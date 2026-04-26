@@ -44,7 +44,7 @@
 
 // Create a new emulator, messy ifdefs ensure that only one links at a time
 Emu* NewEmulator()
-{  
+{
   #if (EMULATOR==EMU_NES)
   return NewNofrendo(VIDEO_STANDARD);
   #endif
@@ -85,8 +85,9 @@ void emu_loop()
 // dual core mode runs emulator on comms core
 void emu_task(void* arg)
 {
+    disableCore0WDT();
     printf("emu_task %s running on core %d at %dmhz\n",
-      _emu->name.c_str(),xPortGetCoreID(),rtc_clk_cpu_freq_value(rtc_clk_cpu_freq_get()));
+      _emu->name.c_str(),xPortGetCoreID(),(int)getCpuFrequencyMhz());
     emu_init();
     for (;;)
       emu_loop();
@@ -111,14 +112,16 @@ esp_err_t mount_filesystem()
 }
 
 void setup()
-{ 
-  rtc_clk_cpu_freq_set(RTC_CPU_FREQ_240M);  
+{
+  setCpuFrequencyMhz(240);
+  disableCore0WDT();
+  disableCore1WDT();
   mount_filesystem();                       // mount the filesystem!
   _emu = NewEmulator();                     // create the emulator!
-  hid_init("emu32");                        // bluetooth hid on core 1!
 
   #ifdef SINGLE_CORE
   emu_init();
+  hid_init("emu32");
   video_init(_emu->cc_width,_emu->flavor,_emu->composite_palette(),_emu->standard); // start the A/V pump on app core
   #else
   xTaskCreatePinnedToCore(emu_task, "emu_task", EMULATOR == EMU_NES ? 5*1024 : 3*1024, NULL, 0, NULL, 0); // nofrendo needs 5k word stack, start on core 0
@@ -132,10 +135,10 @@ void perf()
   if (_drawn >= _next) {
     float elapsed_us = 120*1000000/(_emu->standard ? 60 : 50);
     _next = _drawn + 120;
-    
+
     printf("frame_time:%d drawn:%d displayed:%d blit_ticks:%d->%d, isr time:%2.2f%%\n",
       _frame_time/240,_drawn,_frame_counter,_blit_ticks_min,_blit_ticks_max,(_isr_us*100)/elapsed_us);
-      
+
     _blit_ticks_min = 0xFFFFFFFF;
     _blit_ticks_max = 0;
     _isr_us = 0;
@@ -147,24 +150,26 @@ void perf(){};
 
 // this loop always runs on app_core (1).
 void loop()
-{    
+{
   #ifdef SINGLE_CORE
   emu_loop();
   #else
-  // start the video after emu has started
+  // start BT and video after emu has allocated its memory
   if (!_inited) {
     if (_lines) {
       printf("video_init\n");
       video_init(_emu->cc_width,_emu->flavor,_emu->composite_palette(),_emu->standard); // start the A/V pump
+      hid_init("emu32");  // BT after video — picture is priority
       _inited = true;
     } else {
       vTaskDelay(1);
     }
   }
   #endif
-  
+
   // update the bluetooth edr/hid stack
-  hid_update();
+  if (_inited)
+    hid_update();
 
   // Dump some stats
   perf();

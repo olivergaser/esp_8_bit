@@ -24,6 +24,8 @@
 #include <string>
 using namespace std;
 
+#include <esp_heap_caps.h>
+
 #include "hci_server.h"
 #include "hid_server.h"
 
@@ -225,7 +227,8 @@ class SDPParse {
 public:
     SDPParse(int sock) : _sdp_sock(sock)
     {
-       if (sock)
+        _buf.reserve(1024);  // pre-alloc to avoid fragmentation during repeated resizes
+        if (sock)
            service_search();
     }
 
@@ -340,12 +343,19 @@ public:
         uint32_t n,id;
         while (_data < end) {
             if (want_id) {
+                if (end - _data < 3) { printf("SDP: truncated id\n"); return -1; }
                 _current_id = get_id16();
                 if (_current_id == -1)
                     return -1;
                 printf("%s %d\n",get_name(_current_id),_current_id);
             }
+            if (_data >= end) { printf("SDP: truncated header\n"); return -1; }
             int t = header(n);
+            // Bounds check: make sure n bytes are available
+            if (n > (uint32_t)(end - _data)) {
+                printf("SDP: bounds error type:%d n:%d avail:%d\n", t, n, (int)(end - _data));
+                return -1;
+            }
             switch (t) {
                 case SDP_DE_NULL:
                     printf("SDP_DE_NULL\n");
@@ -379,11 +389,20 @@ public:
                     break;
                 case SDP_DE_STRING:
                 {
+                    // Guard: avoid huge allocations that would crash
+                    if (n > 2048) {
+                        printf("SDP_DE_STRING: too large %d, skipping\n", n);
+                        _data += n;
+                        break;
+                    }
                     string s((const char*)_data,n);
                     _data += n;
                     on_string(s);
                     PAD(level);
-                    printf("SDP_DE_STRING: %s\n",s.c_str());
+                    if (_current_id == SDP_ATTR_HID_DESCRIPTOR_LIST)
+                        printf("SDP_DE_STRING: %d bytes (HID descriptor)\n",(int)n);
+                    else
+                        printf("SDP_DE_STRING: %s\n",s.c_str());
                 }
                     break;
                 case SDP_DE_UUID:
@@ -470,15 +489,34 @@ public:
         uint16_t tid = u16();
         uint16_t total = u16();
         switch (pid) {
-            case 7:     // search attribute resonse
+            case 7:     // search attribute response
             {
                 int count = u16();
+                if (count <= 0 || count > 512) {
+                    printf("SDP: add() invalid count %d\n", count);
+                    return 0;
+                }
                 const uint8_t* cont = _data + count;
+                if (cont >= data + len) {
+                    printf("SDP: add() packet bounds error\n");
+                    return 0;
+                }
                 size_t pos = _buf.size();
+                // Cap total buffer at 4KB to prevent heap exhaustion
+                if (pos + (size_t)count > 4096) {
+                    printf("SDP: buffer limit reached (%d), parsing what we have\n", (int)(pos+count));
+                    return 0;   // parse what we have
+                }
+                // Check if we have enough heap (need count bytes + overhead)
+                if (heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) < (size_t)count + 1024) {
+                    printf("SDP: low heap (%d free), parsing what we have\n",
+                           (int)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT));
+                    return 0;
+                }
                 _buf.resize(pos + count);
                 memcpy(&_buf[pos],_data,count);
                 if (!cont[0])
-                    return 0;   // go all we are going to get: we now have data in _buf
+                    return 0;   // got all we are going to get: we now have data in _buf
                 service_search(cont+1,cont[0]);
                 break;
             }
@@ -776,7 +814,7 @@ void InputDevice::authentication_complete(int status)
 {
     // entered the wrong kb code...
     if (status)
-        printf("pin didn't work, won't create a link key: %d\n");
+        printf("authentication failed, status: %d\n", status);
 
     if (!_reconnect) {
         _control = l2_open(&_bdaddr, HID_CONTROL_PSM);
@@ -908,6 +946,9 @@ class HIDSource {
             case CALLBACK_INQUIRY_DONE:
                 for (auto* id : _devices)
                     id->connect();
+                // restart inquiry if no HID devices found yet
+                if (_devices.empty())
+                    hci_start_inquiry(5);
                 break;
 
             case CALLBACK_REMOTE_NAME:
@@ -963,15 +1004,18 @@ class HIDSource {
         printf("HID CONTROL %02X %d\n",data[0],len);
     }
 
-    // get hid (events). max one per call
-    // called from emu thread
+    // get hid (events). drain queue, return latest packet only.
+    // called from emu thread at ~60fps; Xbox sends at ~125Hz so queue fills fast.
     int get(uint8_t* dst, int dst_len)
     {
         for (auto d : _devices) {
             if (d->_interrupt) {
-                int len = l2_recv(d->_interrupt,dst,dst_len);
+                // Drain all queued packets — only the LAST (most current) state matters
+                int len = 0, n;
+                while ((n = l2_recv(d->_interrupt, dst, dst_len)) > 0)
+                    len = n;    // keep reading until empty; dst holds the latest
                 if (len > 0) {
-                    _wii.hid(d,dst,len);
+                    _wii.hid(d, dst, len);
                     return len;
                 }
                 if (len < 0) {

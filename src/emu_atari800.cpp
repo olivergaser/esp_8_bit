@@ -1286,6 +1286,7 @@ public:
         unpack((path + "/gravity_worms.atr").c_str(),gravity_worms_atr,sizeof(gravity_worms_atr));
         unpack((path + "/wasteland.atr").c_str(),wasteland_atr,sizeof(wasteland_atr));
         unpack((path + "/star_raiders_II.atr").c_str(),star_raiders_II_atr,sizeof(star_raiders_II_atr));
+        unpack((path + "/Miner2049er.rom").c_str(),miner2049er_rom,sizeof(miner2049er_rom));
         return 0;
     }
 
@@ -1328,11 +1329,18 @@ public:
     virtual int audio_buffer(int16_t* b, int len)
     {
         int n = frame_sample_count();
-        Sound_Callback((uint8_t*)b,n);      // in bytes
+        Sound_Callback((uint8_t*)b,n);      // fills n 8-bit unsigned samples (silence=128)
         uint8_t* b8 = (uint8_t*)b;
+
+        // POKEY outputs 8-bit unsigned samples centered at 128 (silence = 128).
+        // The high-pass filter in pokeysnd.c guarantees this centering:
+        //   int s = iout - (_lp >> 8) + 128
+        // Convert to signed 16-bit centered at 0 for audio_write_16:
+        //   (b - 128) << 8  maps  [0..255] → [-32768..32512],  silence(128) → 0
+        // audio_write_16 then shifts right 8 bits → [-128..127], clamps to [-32..31],
+        // and stores as duty [0..63] around the center value 32.
         for (int i = n-1; i >= 0; i--) {
-            int s16 = (b8[i] ^ 0x80) << 8;
-            b[i] = s16;
+            b[i] = (int16_t)((b8[i] - 128) << 8);
         }
         return n;
     }
@@ -1422,4 +1430,18 @@ void LIBATARI800_Mouse(void)
 Emu* NewAtari800(int ntsc)
 {
     return new EmuAtari800(ntsc);
+}
+
+// Ensure Miner2049er.rom is present on SPIFFS, unpacking from flash if needed.
+// Called from gui.cpp insert_default() before the file list is scanned.
+extern "C" void ensure_miner2049er_on_spiffs(const char* dir_path)
+{
+    std::string p = std::string(dir_path) + "/Miner2049er.rom";
+    FILE* f = fopen(p.c_str(), "rb");
+    if (f) {
+        fclose(f);
+        return;
+    }
+    printf("ensure_miner2049er: extracting Miner2049er.rom to SPIFFS\n");
+    unpack(p.c_str(), miner2049er_rom, sizeof(miner2049er_rom));
 }

@@ -134,6 +134,7 @@ int l2_state(int s);
 // store state, show messages
 int sys_get_pref(const char* key, char* value, int max_len);
 void sys_set_pref(const char* key, const char* value);
+void clear_bt_link_keys();  // erase stale BT pairing keys so re-pairing works
 void sys_msg(const char* msg);          // temporarily display a msg
 
 int read_link_key(const bdaddr_t* addr, uint8_t* key);  // do we have a link key for this device?

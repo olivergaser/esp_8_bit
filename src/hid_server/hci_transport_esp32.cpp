@@ -2,6 +2,8 @@
 #include <esp32-hal-log.h>
 #include <esp32-hal-bt.h>
 #include <nvs.h>
+#include <ctype.h>
+#include <string.h>
 
 #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
 #error Bluetooth is not enabled! Please run `make menuconfig` to enable it
@@ -25,21 +27,29 @@ struct {
 
 hci_handle hci_open()
 {
+    printf("hci_open: releasing BLE memory\n");
+    esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+
+    printf("hci_open: calling btStart\n");
     if (!btStart()) {
-        log_e("btStart failed");
+        printf("hci_open: btStart FAILED\n");
         return NULL;
     }
+    printf("hci_open: btStart OK, registering VHCI callbacks\n");
 
     _hci_transport._cb.notify_host_recv = [](uint8_t *data, uint16_t len) -> int {
         if (_hci_transport.handler)
             _hci_transport.handler(&_hci_transport,data,len,_hci_transport.handler_ref);
+        return 0;
     };
     _hci_transport._cb.notify_host_send_available = []() {
+        printf("hci: ready_to_send fired\n");
         if (_hci_transport.ready_handler)
             _hci_transport.ready_handler(&_hci_transport,_hci_transport.ready_handler_ref);
     };
 
-    esp_vhci_host_register_callback(&_hci_transport._cb); // open for buisness
+    esp_vhci_host_register_callback(&_hci_transport._cb);
+    printf("hci_open: done, BT stack running\n");
     return &_hci_transport;
 }
 
@@ -63,7 +73,8 @@ void hci_set_ready_to_send_handler(hci_handle h, hci_on_ready_to_send_handler p,
 
 int  hci_send(hci_handle h, const uint8_t* data, int len)
 {
-    esp_vhci_host_send_packet((uint8_t*)data,len);
+    esp_vhci_host_send_packet((uint8_t*)data,(uint16_t)len);
+    return 0;
 }
 
 int  hci_send_available(hci_handle h)
@@ -88,6 +99,30 @@ static uint32_t open_nvs()
     };
 #endif
     return _nvs_handle;
+}
+
+// Erase ALL stored BT link keys (once) so fresh pairing works after firmware update.
+// Uses a "cleared" marker key so this only runs once per firmware flash.
+void clear_bt_link_keys()
+{
+    nvs_handle_t h = 0;
+    if (nvs_open("esp_8_bit", NVS_READWRITE, &h) != ESP_OK || !h)
+        return;
+
+    // Check if we already cleared on this firmware version
+    char marker[4] = {0};
+    size_t sz = sizeof(marker);
+    if (nvs_get_str(h, "btclr", marker, &sz) == ESP_OK && marker[0] == '1') {
+        nvs_close(h);
+        return;  // already cleared, don't repeat
+    }
+
+    // First boot after flash: erase all entries (link keys + prefs — game auto-loads anyway)
+    printf("BT: clearing all stored link keys for fresh pairing\n");
+    nvs_erase_all(h);
+    nvs_set_str(h, "btclr", "1");
+    nvs_commit(h);
+    nvs_close(h);
 }
 
 int sys_get_pref(const char* key, char* value, int max_len)
