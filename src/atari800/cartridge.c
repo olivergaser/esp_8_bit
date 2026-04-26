@@ -1241,7 +1241,15 @@ void unmap_file(void* ptr);
 void free_cart(CARTRIDGE_image_t *cart)
 {
     printf("free_cart %s:%d\n",cart->filename,cart->size);
-    unmap_file(cart->base);
+    if (cart->base != NULL) {
+        /* Previously mmap'd via CrapFS – now loaded into malloc'd RAM */
+        free(cart->base);
+        cart->base = NULL;
+    } else if (cart->image != NULL) {
+        /* CART-format: image was malloc'd separately (base==NULL) */
+        free(cart->image);
+    }
+    cart->image = NULL;
 }
 
 /* Before first use of the cartridge, preprocess its contents if needed. */
@@ -1470,16 +1478,12 @@ static int InsertCartridge(const char *filename, CARTRIDGE_image_t *cart)
 	/* if full kilobytes, assume it is raw image */
 	if ((len & 0x3ff) == 0) {
 
-        fclose(fp);
-        cart->image = cart->base = map_file(filename,len);
-#if 0
-		/* alloc memory and read data */
-		cart->image = (UBYTE *) Util_malloc(len);
-		if (fread(cart->image, 1, len, fp) < len) {
+		/* alloc memory and read data (map_file requires app1 OTA partition not present) */
+		cart->image = cart->base = (UBYTE *) Util_malloc(len);
+		if (fread(cart->image, 1, len, fp) < (size_t)len) {
 			Log_print("Error reading cartridge.\n");
 		}
 		fclose(fp);
-#endif
 
 		/* find cart type */
 		cart->type = CARTRIDGE_NONE;
@@ -1521,17 +1525,13 @@ static int InsertCartridge(const char *filename, CARTRIDGE_image_t *cart)
 			len = CARTRIDGE_kb[type] << 10;
 			cart->size = CARTRIDGE_kb[type];
 
-            fclose(fp);
-            cart->base = map_file(filename,len+16);   // skip header
-            cart->image = cart->base + 16;
-#if 0
-			/* alloc memory and read data */
+			/* alloc memory and read data (map_file requires app1 OTA partition not present) */
+			cart->base = NULL;
 			cart->image = (UBYTE *) Util_malloc(len);
-			if (fread(cart->image, 1, len, fp) < len) {
+			if (fread(cart->image, 1, len, fp) < (size_t)len) {
 				Log_print("Error reading cartridge.\n");
 			}
 			fclose(fp);
-#endif
 
 			checksum = (header[8] << 24) |
 				(header[9] << 16) |

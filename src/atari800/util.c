@@ -54,6 +54,9 @@
 #include "atari.h"
 #include "platform.h"
 #include "util.h"
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 int Util_chrieq(char c1, char c2)
 {
@@ -282,8 +285,14 @@ double Util_round(double x)
 
 void *Util_malloc(size_t size)
 {
-    printf("Util_malloc %dk\n",size);
-	void *ptr = malloc(size);
+    printf("Util_malloc %d\n",(int)size);
+#ifdef ESP_PLATFORM
+    // Use 32-bit capable heap (IRAM+DRAM) to avoid exhausting general heap
+    // which is shared with the BT stack.
+    void *ptr = heap_caps_malloc(size, MALLOC_CAP_32BIT);
+#else
+    void *ptr = malloc(size);
+#endif
 	if (ptr == NULL) {
 		Atari800_ErrExit();
 		printf("Fatal error: out of memory\n");

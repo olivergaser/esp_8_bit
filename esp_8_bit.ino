@@ -154,12 +154,13 @@ void loop()
   #ifdef SINGLE_CORE
   emu_loop();
   #else
-  // start BT and video after emu has allocated its memory
+  // start video then BT after emu has allocated its memory
   if (!_inited) {
     if (_lines) {
       printf("video_init\n");
       video_init(_emu->cc_width,_emu->flavor,_emu->composite_palette(),_emu->standard); // start the A/V pump
-      hid_init("emu32");  // BT after video — picture is priority
+      printf("hid_init\n");
+      hid_init("emu32");                    // BT starts after emulator owns all its memory
       _inited = true;
     } else {
       vTaskDelay(1);

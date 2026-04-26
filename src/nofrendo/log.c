@@ -68,7 +68,7 @@ int log_print(const char *string)
    return 0;
 }
 
-int log_printf(const char *format, ... )
+int nofrendo_log_printf(const char *format, ... )
 {
    /* don't allocate on stack every call */
    static char buffer[1024 + 1];
@@ -106,7 +106,7 @@ int log_print(const char *string)
    return 0;
 }
 
-int log_printf(const char *format, ... )
+int nofrendo_log_printf(const char *format, ... )
 {
    UNUSED(format);
 
