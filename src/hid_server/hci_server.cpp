@@ -1421,12 +1421,12 @@ private:
 
             case HCI_IO_CAPABILITY_REQUEST_EVT:
             {
-                // SSP Just Works: NoInputNoOutput, no OOB, NoBonding
+                // SSP Just Works: NoInputNoOutput, no OOB, GeneralBonding (so link key is stored)
                 uint8_t buf[9];
                 memcpy(buf, data, 6);   // BD_ADDR of remote
                 buf[6] = 0x03;          // IO_Capability: NoInputNoOutput
                 buf[7] = 0x00;          // OOB_Data_Present: no
-                buf[8] = 0x00;          // Authentication_Requirements: NoBonding
+                buf[8] = 0x04;          // Authentication_Requirements: GeneralBonding, no MITM
                 printf("SSP: IO_CAPABILITY_REQUEST from %02x:%02x:%02x:%02x:%02x:%02x\n",
                     data[5],data[4],data[3],data[2],data[1],data[0]);
                 cmd(HCI_IO_CAPABILITY_REQUEST_REPLY, buf, sizeof(buf));
@@ -1436,6 +1436,13 @@ private:
             case HCI_USER_CONFIRMATION_REQUEST_EVT:
                 printf("SSP: USER_CONFIRMATION_REQUEST — auto-accepting\n");
                 cmd(HCI_USER_CONFIRMATION_REQUEST_REPLY, data, 6);
+                break;
+
+            case 0x36:  // HCI_SIMPLE_PAIRING_COMPLETE_EVT
+                printf("SSP: pairing complete, status=%d\n", data[0]);
+                break;
+
+            case 0x32:  // HCI_IO_CAPABILITY_RESPONSE_EVT (informational, remote side)
                 break;
 
             default:

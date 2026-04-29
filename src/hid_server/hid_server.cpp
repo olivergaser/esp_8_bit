@@ -946,9 +946,8 @@ class HIDSource {
             case CALLBACK_INQUIRY_DONE:
                 for (auto* id : _devices)
                     id->connect();
-                // restart inquiry if no HID devices found yet
-                if (_devices.empty())
-                    hci_start_inquiry(5);
+                // always restart inquiry — keep looking for new controllers or reconnections
+                hci_start_inquiry(5);
                 break;
 
             case CALLBACK_REMOTE_NAME:

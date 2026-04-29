@@ -118,6 +118,7 @@ void setup()
   disableCore0WDT();
   disableCore1WDT();
 
+  clear_bt_link_keys();                     // erase stale keys once per firmware flash (NVS, safe before btStart)
   mount_filesystem();                       // mount the filesystem!
   _emu = NewEmulator();                     // create the emulator!
 
