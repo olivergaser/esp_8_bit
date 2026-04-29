@@ -17,6 +17,7 @@
 #include "esp_system.h"
 #include "esp_int_wdt.h"
 #include "esp_spiffs.h"
+#include "src/hid_server/hci_server.h"
 
 #define PERF  // some stats about where we spend our time
 #include "src/emu.h"
@@ -116,6 +117,7 @@ void setup()
   setCpuFrequencyMhz(240);
   disableCore0WDT();
   disableCore1WDT();
+
   mount_filesystem();                       // mount the filesystem!
   _emu = NewEmulator();                     // create the emulator!
 

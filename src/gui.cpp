@@ -1082,6 +1082,57 @@ static void ir(const uint8_t* j, int len)
     _last_pad = pad;
 }
 
+// Xbox Wireless Controller (BT) HID report parser
+// Report: [report_id=0x01] lx(2) ly(2) rx(2) ry(2) lt(2) rt(2) dpad(1) btns1(1) btns2(1) ...
+// Byte offsets are into the data payload AFTER report_id (i.e., d[0] = first data byte)
+static void xbox(const uint8_t* d, int len)
+{
+    if (len < 13) return;
+
+    // Left stick: bytes 0-1 (lx), 2-3 (ly) — signed 16-bit, centre=0
+    int16_t lx = (int16_t)(d[0] | (d[1] << 8));
+    int16_t ly = (int16_t)(d[2] | (d[3] << 8));
+
+    // D-pad: byte 12, hat switch: 0=U,1=UR,2=R,3=DR,4=D,5=DL,6=L,7=UL,8=neutral
+    uint8_t hat = d[12];
+
+    // Buttons byte 10: A=bit0 B=bit1 X=bit2 Y=bit3 LB=bit4 RB=bit5
+    // Buttons byte 11: View=bit2 Menu=bit3
+    uint8_t b10 = (len > 10) ? d[10] : 0;
+    uint8_t b11 = (len > 11) ? d[11] : 0;
+
+    int pad = 0;
+    const int DEADZONE = 10000;
+    if (lx < -DEADZONE) pad |= GENERIC_LEFT;
+    if (lx >  DEADZONE) pad |= GENERIC_RIGHT;
+    if (ly < -DEADZONE) pad |= GENERIC_UP;
+    if (ly >  DEADZONE) pad |= GENERIC_DOWN;
+
+    if (hat == 0 || hat == 1 || hat == 7) pad |= GENERIC_UP;
+    if (hat == 2 || hat == 1 || hat == 3) pad |= GENERIC_RIGHT;
+    if (hat == 4 || hat == 3 || hat == 5) pad |= GENERIC_DOWN;
+    if (hat == 6 || hat == 5 || hat == 7) pad |= GENERIC_LEFT;
+
+    if (b10 & 0x01) pad |= GENERIC_FIRE;       // A
+    if (b10 & 0x02) pad |= GENERIC_FIRE_B;     // B
+    if (b10 & 0x04) pad |= GENERIC_FIRE_A;     // X
+    if (b10 & 0x08) pad |= GENERIC_FIRE_Y;     // Y (if defined)
+    if (b11 & 0x04) pad |= GENERIC_RESET;      // View (select/back)
+    if (b11 & 0x08) pad |= GENERIC_RESET;      // Menu (start)
+
+    pad_key(GENERIC_UP,    pad, 82);
+    pad_key(GENERIC_DOWN,  pad, 81);
+    pad_key(GENERIC_RIGHT, pad, 79);
+    pad_key(GENERIC_LEFT,  pad, 80);
+    pad_key(GENERIC_RESET, pad, 58);
+    pad_key(GENERIC_FIRE | GENERIC_FIRE_A | GENERIC_FIRE_B, pad, 40);
+    _last_pad = pad;
+
+    // also send raw so the emulator can use it
+    uint8_t buf[3] = { 0x42, (uint8_t)(pad & 0xFF), (uint8_t)(pad >> 8) };
+    _gui._emu->hid(buf, sizeof(buf));
+}
+
 void gui_hid(const uint8_t* hid, int len)  // Parse HID event
 {
     if (hid[0] != 0xA1)
@@ -1091,6 +1142,15 @@ void gui_hid(const uint8_t* hid, int len)  // Parse HID event
         printf("%02X",hid[i]);
     printf("\n");
     */
+
+    // Xbox BT controller sends report_id=0x01 with 15+ bytes of gamepad data.
+    // Keyboard also uses 0x01 but is much shorter (typically 9 bytes).
+    // Distinguish by packet length: Xbox reports are >= 15 bytes.
+    if (hid[1] == 0x01 && len >= 15) {
+        xbox(hid+2, len-2);
+        return;
+    }
+
     switch (hid[1]) {
         case 0x01: keyboard(hid+1,len-1);   break;   // parse keyboard and maintain 1 key state
         case 0x32: wii();                   break;   // parse wii stuff: generic?

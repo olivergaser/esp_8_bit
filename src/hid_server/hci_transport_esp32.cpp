@@ -112,7 +112,7 @@ void clear_bt_link_keys()
     // Check if we already cleared on this firmware version
     char marker[4] = {0};
     size_t sz = sizeof(marker);
-    if (nvs_get_str(h, "btclr", marker, &sz) == ESP_OK && marker[0] == '1') {
+    if (nvs_get_str(h, "btclr", marker, &sz) == ESP_OK && marker[0] == '2') {
         nvs_close(h);
         return;  // already cleared, don't repeat
     }
@@ -120,7 +120,7 @@ void clear_bt_link_keys()
     // First boot after flash: erase all entries (link keys + prefs — game auto-loads anyway)
     printf("BT: clearing all stored link keys for fresh pairing\n");
     nvs_erase_all(h);
-    nvs_set_str(h, "btclr", "1");
+    nvs_set_str(h, "btclr", "2");
     nvs_commit(h);
     nvs_close(h);
 }

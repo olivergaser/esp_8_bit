@@ -18,6 +18,9 @@
 #include "emu.h"
 #include "media.h"
 #include "math.h"
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
 
 extern "C" {
 #include "atari800/libatari800.h"
@@ -1156,7 +1159,7 @@ public:
     // allocate most of the big stuff in 32 bit  mem
     void init_screen()
     {
-        Screen_atari = (ULONG*)MALLOC32(Screen_WIDTH*Screen_HEIGHT,"Screen_atari");    // 32 bit access plz
+        Screen_atari = (ULONG*)MALLOC32(Screen_WIDTH*Screen_HEIGHT,"Screen_atari");    // 32 bit / DMA access required
         MEMORY_mem = (uint8_t*)MALLOC32(64*1024 + 4,"MEMORY_mem");
         _lines = (uint8_t**)MALLOC32(height*sizeof(uint8_t*),"_lines");
         const uint8_t* s = (uint8_t*)Screen_atari;

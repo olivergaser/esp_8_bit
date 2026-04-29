@@ -30,6 +30,10 @@ using namespace std;
 #include "hci_transport.h"
 #include "hci_server.h"
 
+#ifdef ESP_PLATFORM
+#include "esp_system.h"
+#endif
+
 #if 0
 #define TRACE trace
 #define PRINTF printf
@@ -53,6 +57,9 @@ using namespace std;
 #define HCI_WRITE_CLASS_OF_DEVICE          (0x0024 | HCI_GRP_HOST_CONT_BASEBAND_CMDS)
 #define HCI_WRITE_SCAN_ENABLE              (0x001A | HCI_GRP_HOST_CONT_BASEBAND_CMDS)
 #define HCI_WRITE_AUTH_ENABLE              (0x0020 | HCI_GRP_HOST_CONT_BASEBAND_CMDS)
+#define HCI_WRITE_SIMPLE_PAIRING_MODE      (0x0056 | HCI_GRP_HOST_CONT_BASEBAND_CMDS)
+#define HCI_IO_CAPABILITY_REQUEST_REPLY    (0x002B | HCI_GRP_LINK_CONT_CMDS)
+#define HCI_USER_CONFIRMATION_REQUEST_REPLY (0x002C | HCI_GRP_LINK_CONT_CMDS)
 
 #define HCI_ROLE_DISCOVERY                 (0x0009 | HCI_GRP_LINK_POLICY_CMDS)
 #define HCI_SWITCH_ROLE                    (0x000B | HCI_GRP_LINK_POLICY_CMDS)
@@ -73,6 +80,9 @@ using namespace std;
 #define HCI_AUTHENTICATION_REQUESTED       (0x0011 | HCI_GRP_LINK_CONT_CMDS)
 #define HCI_REMOTE_NAME_REQUEST            (0x0019 | HCI_GRP_LINK_CONT_CMDS)
 
+
+#define HCI_IO_CAPABILITY_REQUEST_EVT       0x31
+#define HCI_USER_CONFIRMATION_REQUEST_EVT   0x33
 
 #define HCI_INQUIRY_COMP_EVT                0x01
 #define HCI_INQUIRY_RESULT_EVT              0x02
@@ -361,11 +371,25 @@ public:
         return true;
     }
 
+    bool write(vector<uint8_t>&& d)
+    {
+        lock_guard<mutex> lock(_mutex);
+        assert(_read <= _write && (_write - _read <= QSIZE));
+        if (_write - _read == QSIZE)
+            return false;
+        _data[_write++ & (QSIZE-1)] = std::move(d);
+        return true;
+    }
+
     bool write(const uint8_t* data, int len)
     {
+        if (esp_get_free_heap_size() < 4096) {
+            printf("PacketQ::write: LOW HEAP (%d), dropping packet\n", (int)esp_get_free_heap_size());
+            return false;
+        }
         vector<uint8_t> buf(len);
         memcpy(&buf[0],data,len);
-        return write(buf);
+        return write(std::move(buf));
     }
 };
 
@@ -534,10 +558,22 @@ public:
         const uint8_t* data = ((const uint8_t*)p) + 5;
         int len = p->length;
         if (pt == 2) {  // start of a packet
+            if (esp_get_free_heap_size() < 4096) {
+                printf("BTDevice::data: LOW HEAP (%d), dropping packet\n", (int)esp_get_free_heap_size());
+                _packet_pos = 0;
+                return false;
+            }
             _packet.resize(p->l2capLength); // length of payload
             _packet_cid = p->cid;
+            _packet_pos = 0;                // reset on new packet start
             data += 4;
             len -= 4;                       // skip header
+        }
+        if (_packet_pos + len > (int)_packet.size()) {
+            printf("BTDevice::data: overrun (pos=%d len=%d cap=%d), resetting\n",
+                _packet_pos, len, (int)_packet.size());
+            _packet_pos = 0;
+            return false;
         }
         memcpy(&_packet[_packet_pos],data,len);
         _packet_pos += len;
@@ -671,6 +707,10 @@ public:
     int send(const void* data = 0, int len = 0, int cid = 1)
     {
         int n = sizeof(l2cap_data) + len;
+        if (esp_get_free_heap_size() < 4096) {
+            printf("BTDevice::send: LOW HEAP (%d), dropping\n", (int)esp_get_free_heap_size());
+            return -1;
+        }
         vector<uint8_t> buf(n);
         l2cap_data* d = (l2cap_data*)&buf[0];
         d->type = 0x02;                 // acl
@@ -890,6 +930,15 @@ public:
 
     int update()
     {
+        // If notify_host_send_available fired before hci_set_ready_to_send_handler
+        // was called (race during btStart), we missed the init trigger. Poll here so
+        // HCI_RESET is sent as soon as the VHCI is actually ready.
+        if (_state == -1 && hci_send_available(_hci)) {
+            printf("hci: polling kick — sending HCI_RESET\n");
+            cmd(HCI_RESET);
+            _state = 0;
+        }
+
         // send any pending
         vector<uint8_t> buf;
         while (hci_send_available(_hci) && _tx.read(buf))
@@ -945,6 +994,10 @@ private:
     // hci command
     int cmd(uint16_t c, const void* data = 0, int len = 0)
     {
+        if (esp_get_free_heap_size() < 4096) {
+            printf("HCI::cmd: LOW HEAP (%d), dropping cmd 0x%04X\n", (int)esp_get_free_heap_size(), c);
+            return -1;
+        }
         vector<uint8_t> buf(len+4);
         if (data)
             memcpy(&buf[4],data,len);
@@ -1298,9 +1351,20 @@ private:
                         _state |= MASK_INITED;
                         _callback(CALLBACK_READY,data+3,1,_callback_ref);
 
-                        uint8_t a = 0;                      // disable auth
+                        uint8_t a = 0;                      // disable legacy auth
                         cmd(HCI_WRITE_AUTH_ENABLE,&a,1);    // we will manually bond where appropriate
                     }
+                        break;
+
+                    case HCI_WRITE_AUTH_ENABLE:
+                    {
+                        uint8_t mode = 1;
+                        cmd(HCI_WRITE_SIMPLE_PAIRING_MODE,&mode,1); // enable SSP (BT 2.1+ Just Works)
+                    }
+                        break;
+
+                    case HCI_WRITE_SIMPLE_PAIRING_MODE:
+                        printf("SSP enabled, BT init complete\n");
                         break;
 
                     case HCI_WRITE_LINK_POLICY:
@@ -1354,6 +1418,26 @@ private:
             case HCI_LINK_KEY_NOTIFICATION_EVT:
                 write_link_key((const bdaddr_t*)data,data+6);
                 break;
+
+            case HCI_IO_CAPABILITY_REQUEST_EVT:
+            {
+                // SSP Just Works: NoInputNoOutput, no OOB, NoBonding
+                uint8_t buf[9];
+                memcpy(buf, data, 6);   // BD_ADDR of remote
+                buf[6] = 0x03;          // IO_Capability: NoInputNoOutput
+                buf[7] = 0x00;          // OOB_Data_Present: no
+                buf[8] = 0x00;          // Authentication_Requirements: NoBonding
+                printf("SSP: IO_CAPABILITY_REQUEST from %02x:%02x:%02x:%02x:%02x:%02x\n",
+                    data[5],data[4],data[3],data[2],data[1],data[0]);
+                cmd(HCI_IO_CAPABILITY_REQUEST_REPLY, buf, sizeof(buf));
+            }
+                break;
+
+            case HCI_USER_CONFIRMATION_REQUEST_EVT:
+                printf("SSP: USER_CONFIRMATION_REQUEST — auto-accepting\n");
+                cmd(HCI_USER_CONFIRMATION_REQUEST_REPLY, data, 6);
+                break;
+
             default:
                 PRINTF("unhandled hci case\n");
         }
