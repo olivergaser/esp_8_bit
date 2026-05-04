@@ -1168,9 +1168,19 @@ public:
             s += width;
         }
         under_atarixl_os = (uint8_t*)MALLOC32(16*1024,"under_atarixl_os");
-        under_cart809F = (uint8_t*)MALLOC32(8*1024,"under_cart809F");
-        under_cartA0BF = (uint8_t*)MALLOC32(8*1024,"under_cartA0BF");
+        // Cart save-state buffers deferred to first cart insert: saves 16 KB DRAM
+        // for BT controller init (which fails with NO_MEM otherwise).
+        under_cart809F = NULL;
+        under_cartA0BF = NULL;
         clear_screen();
+    }
+
+    void ensure_cart_buffers()
+    {
+        if (!under_cart809F)
+            under_cart809F = (uint8_t*)MALLOC32(8*1024,"under_cart809F");
+        if (!under_cartA0BF)
+            under_cartA0BF = (uint8_t*)MALLOC32(8*1024,"under_cartA0BF");
     }
 
     void clear_screen()
@@ -1293,10 +1303,17 @@ public:
         return 0;
     }
 
+    virtual void init_video_only()
+    {
+        if (!_lines)
+            init_screen();
+    }
+
     virtual int insert(const std::string& path, int flags, int disk_index)
     {
         if (!_lines)
             init_screen();
+        ensure_cart_buffers();   // allocate cart save-state buffers on first insert
 
         // just insert a disk
         if (((flags & 1) == 0) && (get_ext(path) == "atr")) {

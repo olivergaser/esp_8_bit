@@ -115,6 +115,7 @@ public:
     virtual int make_default_media(const std::string& path) = 0;
 
     virtual int insert(const std::string& path, int flags = 1, int disk_index = 0) = 0;
+    virtual void init_video_only() {};   // allocate framebuffer without loading ROM (frees DRAM for BT init)
     static int load(const std::string& path, uint8_t** data, int* len);
     static int head(const std::string& path, uint8_t* data, int len);
     virtual int info(const std::string& file, std::vector<std::string>& strs) { return -1; };

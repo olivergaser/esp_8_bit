@@ -16,6 +16,12 @@
 */
 
 #include "emu.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+// Emulator task runs on Core 0; we must suspend it while calling libatari800_init
+// from Core 1 to avoid racing on shared emulator state.
+extern TaskHandle_t _emu_task_handle;
 
 using namespace std;
 
@@ -563,7 +569,7 @@ public:
     void msg(const char* m)
     {
         _msg = m;
-        _msg_ticks = 120;
+        _msg_ticks = 1800;  // ~30 s for BT debugging
     }
 
     int want(const char* ext)
@@ -612,13 +618,10 @@ public:
 
     void move_tab(int dir)
     {
-        dir += _tab;
-        if (dir < 0 || dir > 2)
-            return;
         _tab_scroll[_tab] = _scroll;
         _tab_hilited[_tab] = _hilited;
-        _tab = dir;
-        _scroll = _tab_scroll[_tab] ;
+        _tab = (_tab + dir + 3) % 3;   // wrap around all three tabs
+        _scroll = _tab_scroll[_tab];
         _hilited = _tab_hilited[_tab];
         _dirty = true;
     }
@@ -626,10 +629,14 @@ public:
     void move_v(int dir)
     {
         int c = count();
-        _hilited += dir;
+        if (c == 0) return;
         if (_tab != 0) {
             int h = _overlay->OVERLAY_HEIGHT;
-            _hilited = dir == -1 ? _scroll-1 : _scroll+(h-2);   //
+            _hilited = dir == -1 ? _scroll-1 : _scroll+(h-2);
+        } else if (dir == -1 && _hilited == 0) {
+            _hilited = c - 1;  // UP at top → wrap to bottom
+        } else {
+            _hilited += dir;   // DOWN clamps at bottom, no wrap
         }
         _hilited = max(0,min(_hilited,c-1));
     }
@@ -663,7 +670,11 @@ public:
     void insert(const string& path, int flags)
     {
         set_pref("recent",path);
+        // Suspend Core 0 emulator task while reinitialising — libatari800_init()
+        // and libatari800_next_frame() share global state with no mutex.
+        if (_emu_task_handle) vTaskSuspend(_emu_task_handle);
         _emu->insert(_path + "/" + path,flags);
+        if (_emu_task_handle) vTaskResume(_emu_task_handle);
     }
 
     void insert_disk(int dindex, int findex, int reboot = 0)
@@ -767,9 +778,11 @@ public:
                     enter(mods);    // return
                     break;
                 case 82:    // up
+                    msg("key:UP");
                     move_v(-1);
                     break;
                 case 81:    // down
+                    msg("key:DN");
                     move_v(1);
                     break;
                 case 80:    // left
@@ -936,7 +949,10 @@ public:
             _visible = true;
         } else {
             _hilited = recent == -1 ? 0 : recent;
-            enter(0);
+            // Skip auto-load: cart buffers (16 KB) + ROM (16 KB) deferred until user picks
+            // a ROM, freeing DRAM for BT controller init. User picks via GUI after BT is up.
+            _emu->init_video_only();
+            _visible = true;
         }
     }
 
@@ -1085,6 +1101,7 @@ static void ir(const uint8_t* j, int len)
 // Xbox Wireless Controller (BT) HID report parser
 // Report: [report_id=0x01] lx(2) ly(2) rx(2) ry(2) lt(2) rt(2) dpad(1) btns1(1) btns2(1) ...
 // Byte offsets are into the data payload AFTER report_id (i.e., d[0] = first data byte)
+static bool _xbox_first = true;  // absorb first report to ignore residual button state on connect
 static void xbox(const uint8_t* d, int len)
 {
     if (len < 13) return;
@@ -1093,38 +1110,44 @@ static void xbox(const uint8_t* d, int len)
     int16_t lx = (int16_t)(d[0] | (d[1] << 8));
     int16_t ly = (int16_t)(d[2] | (d[3] << 8));
 
-    // D-pad: byte 12, hat switch: 0=U,1=UR,2=R,3=DR,4=D,5=DL,6=L,7=UL,8=neutral
+    // Xbox BT dpad at d[12], hat encoding: 1=N,2=NE,3=E,4=SE,5=S,6=SW,7=W,8=NW,9=neutral
     uint8_t hat = d[12];
 
-    // Buttons byte 10: A=bit0 B=bit1 X=bit2 Y=bit3 LB=bit4 RB=bit5
-    // Buttons byte 11: View=bit2 Menu=bit3
-    uint8_t b10 = (len > 10) ? d[10] : 0;
-    uint8_t b11 = (len > 11) ? d[11] : 0;
+    // Confirmed from HID dump: d[13] B=bit0 A=bit1 Y=bit2 X=bit3
+    uint8_t b13 = (len > 13) ? d[13] : 0;
 
     int pad = 0;
-    const int DEADZONE = 10000;
-    if (lx < -DEADZONE) pad |= GENERIC_LEFT;
-    if (lx >  DEADZONE) pad |= GENERIC_RIGHT;
-    if (ly < -DEADZONE) pad |= GENERIC_UP;
-    if (ly >  DEADZONE) pad |= GENERIC_DOWN;
 
-    if (hat == 0 || hat == 1 || hat == 7) pad |= GENERIC_UP;
-    if (hat == 2 || hat == 1 || hat == 3) pad |= GENERIC_RIGHT;
-    if (hat == 4 || hat == 3 || hat == 5) pad |= GENERIC_DOWN;
-    if (hat == 6 || hat == 5 || hat == 7) pad |= GENERIC_LEFT;
+    // Analog stick deliberately excluded from GUI navigation — stick drift causes
+    // GENERIC_DOWN/UP/LEFT/RIGHT to be permanently set in pad, blocking hat presses.
+    // lx/ly are still forwarded via the raw hid() call below for in-game use.
+    (void)lx; (void)ly;
 
-    if (b10 & 0x01) pad |= GENERIC_FIRE;       // A
-    if (b10 & 0x02) pad |= GENERIC_FIRE_B;     // B
-    if (b10 & 0x04) pad |= GENERIC_FIRE_A;     // X
-    if (b10 & 0x08) pad |= GENERIC_FIRE_Y;     // Y (if defined)
-    if (b11 & 0x04) pad |= GENERIC_RESET;      // View (select/back)
-    if (b11 & 0x08) pad |= GENERIC_RESET;      // Menu (start)
+    // hat: 1=N, 2=NE, 3=E, 4=SE, 5=S, 6=SW, 7=W, 8=NW, 9=neutral
+    if (hat == 1 || hat == 2 || hat == 8) pad |= GENERIC_UP;
+    if (hat == 3 || hat == 2 || hat == 4) pad |= GENERIC_RIGHT;
+    if (hat == 5 || hat == 4 || hat == 6) pad |= GENERIC_DOWN;
+    if (hat == 7 || hat == 6 || hat == 8) pad |= GENERIC_LEFT;
+
+    if (b13 & 0x02) pad |= GENERIC_FIRE;    // A = bit1
+    if (b13 & 0x01) pad |= GENERIC_FIRE_B;  // B = bit0
+    if (b13 & 0x08) pad |= GENERIC_FIRE_A;  // X = bit3
+    if (b13 & 0x04) pad |= GENERIC_FIRE_Y;  // Y = bit2
+    // b14 (View/Menu) deliberately not mapped — position unconfirmed, risks toggling GUI
+
+    // On the very first report: absorb button state (prevents phantom enter() if A is held
+    // on connect), but do NOT absorb direction state (would permanently block the first
+    // press of any direction that happened to be held at connect time).
+    if (_xbox_first) {
+        _xbox_first = false;
+        _last_pad = pad & (GENERIC_FIRE | GENERIC_FIRE_A | GENERIC_FIRE_B | GENERIC_FIRE_Y | GENERIC_RESET);
+        return;
+    }
 
     pad_key(GENERIC_UP,    pad, 82);
     pad_key(GENERIC_DOWN,  pad, 81);
     pad_key(GENERIC_RIGHT, pad, 79);
     pad_key(GENERIC_LEFT,  pad, 80);
-    pad_key(GENERIC_RESET, pad, 58);
     pad_key(GENERIC_FIRE | GENERIC_FIRE_A | GENERIC_FIRE_B, pad, 40);
     _last_pad = pad;
 
@@ -1133,20 +1156,43 @@ static void xbox(const uint8_t* d, int len)
     _gui._emu->hid(buf, sizeof(buf));
 }
 
+static uint8_t _hid_last[8] = {0}; // track d[8..15] to detect changes
+
 void gui_hid(const uint8_t* hid, int len)  // Parse HID event
 {
     if (hid[0] != 0xA1)
         return;
-    /*
-    for (int i = 0; i < len; i++)
-        printf("%02X",hid[i]);
-    printf("\n");
-    */
 
     // Xbox BT controller sends report_id=0x01 with 15+ bytes of gamepad data.
     // Keyboard also uses 0x01 but is much shorter (typically 9 bytes).
     // Distinguish by packet length: Xbox reports are >= 15 bytes.
     if (hid[1] == 0x01 && len >= 15) {
+        // Dump first report to screen so we can see the byte layout
+        {
+            const uint8_t* d = hid+2;
+            int n = len-2;
+            uint8_t cur[8];
+            for (int i = 0; i < 8; i++) cur[i] = (n > 8+i) ? d[8+i] : 0;
+            if (memcmp(cur, _hid_last, 8) != 0) {
+                memcpy(_hid_last, cur, 8);
+                // Show direction/button letters so we can see what the parser detects
+                const uint8_t* d2 = hid+2;
+                uint8_t hat2 = (len > 14) ? d2[12] : 9;
+                uint8_t b13  = (len > 15) ? d2[13] : 0;
+                char buf[12]; int nb = 0;
+                if (hat2==1||hat2==2||hat2==8) buf[nb++]='U';
+                if (hat2==5||hat2==4||hat2==6) buf[nb++]='D';
+                if (hat2==7||hat2==6||hat2==8) buf[nb++]='L';
+                if (hat2==3||hat2==2||hat2==4) buf[nb++]='R';
+                if (b13 & 0x02) buf[nb++]='A';
+                if (b13 & 0x01) buf[nb++]='B';
+                if (b13 & 0x08) buf[nb++]='X';
+                if (b13 & 0x04) buf[nb++]='Y';
+                if (nb == 0)    buf[nb++]='0';
+                buf[nb] = 0;
+                sys_msg(buf);
+            }
+        }
         xbox(hid+2, len-2);
         return;
     }

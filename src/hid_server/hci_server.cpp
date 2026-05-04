@@ -34,7 +34,7 @@ using namespace std;
 #include "esp_system.h"
 #endif
 
-#if 0
+#if 1
 #define TRACE trace
 #define PRINTF printf
 #else
@@ -918,6 +918,14 @@ public:
         return inquiry(duration_secs);
     }
 
+    int cancel_inquiry()
+    {
+        if (!(_state & MASK_INQUIRY))
+            return 0;
+        _state &= ~MASK_INQUIRY;
+        return cmd(HCI_INQUIRY_CANCEL, 0, 0);
+    }
+
     static void trace(int dir, const uint8_t* data, int len)
     {
         static const char *tagnames[5] = { "???", "CMD", "ACL", "ISO", "EVT" };
@@ -1021,7 +1029,7 @@ private:
     {
         if (!(_state & MASK_INQUIRY))
             return 0;
-        _state &= MASK_INQUIRY;
+        _state &= ~MASK_INQUIRY;
         return cmd(HCI_INQUIRY_CANCEL,0,0);
     }
 
@@ -1224,8 +1232,16 @@ private:
         PRINTF("%s %d bytes\n",hci_evt(evt),len);
         switch (evt) {
             case HCI_INQUIRY_COMP_EVT:
-                _state &= ~MASK_INQUIRY;
-                _callback(CALLBACK_INQUIRY_DONE,NULL,0,_callback_ref);
+                // Only fire INQUIRY_DONE if we still think inquiry is running.
+                // If cancel_inquiry() was already called (which clears MASK_INQUIRY),
+                // INQUIRY_CANCEL COMMAND_COMPLETE will fire INQUIRY_DONE instead — don't double-fire.
+                if (_state & MASK_INQUIRY) {
+                    _state &= ~MASK_INQUIRY;
+                    _callback(CALLBACK_INQUIRY_DONE,NULL,0,_callback_ref);
+                } else {
+                    // Inquiry already considered cancelled — ignore late INQUIRY_COMP_EVT
+                    printf("hci: late INQUIRY_COMP_EVT ignored (already cancelled)\n");
+                }
                 break;
 
             case HCI_INQUIRY_RESULT_EVT:
@@ -1233,7 +1249,24 @@ private:
                 int n = *data++;
                 while (n--) {
                     const auto* ii = (const inquiry_info*)data;
-                    inquiry_result(ii);
+                    int dc = (ii->dev_class[0] << 16) | (ii->dev_class[1] << 8) | ii->dev_class[2];
+                    int major = (dc >> 8) & 0x1f;
+                    // Only spam the screen for HID-class devices we actually care about
+                    // — phones/computers (M1/M2) get filtered downstream anyway and otherwise
+                    // overwrite every other message.
+                    inquiry_result(ii);  // must be before get_device check below
+                    if (major == 5) {
+                        // Only show the message when we haven't started connecting yet.
+                        // Once _handle != -1 (create_connection was called), stay silent
+                        // so conn_comp / SSP messages are not overwritten.
+                        BTDevice* bd = get_device(&ii->bdaddr);
+                        if (!bd || bd->_handle == -1) {
+                            char buf[64];
+                            int minor = (dc >> 16) >> 2;
+                            snprintf(buf, sizeof(buf), "HID %02X%02X M%d m%d", ii->bdaddr.b[1], ii->bdaddr.b[0], major, minor);
+                            sys_msg(buf);
+                        }
+                    }
                     _callback(CALLBACK_INQUIRY_RESULT,data,sizeof(inquiry_info),_callback_ref);
                     data += 14;
                 }
@@ -1241,12 +1274,20 @@ private:
                 break;
 
             case HCI_CONNECTION_COMP_EVT:
+            {
+                char buf[48];
+                snprintf(buf, sizeof(buf), "BT: conn_comp st=%d", (int)data[0]);
+                sys_msg(buf);
                 connection_complete((const connection_info*)data);
                 dongle_bug();
+            }
                 break;
 
             case HCI_AUTHENTICATION_COMP_EVT:
             {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "BT: auth st=%d", (int)data[0]);
+                sys_msg(buf);
                 auto ac = (const hci_auth_complete*)data;
                 auto* d = get_device_by_handle(ac->handle);
                 if (d) {
@@ -1258,6 +1299,7 @@ private:
 
             case HCI_CONNECTION_REQUEST_EVT:
             {
+                sys_msg("BT: device connecting!");
                 auto* ci = (connection_request_info*)data;
                 connection_request(ci);
                 _callback(CALLBACK_CONNECTION_REQUEST,data,len,_callback_ref);
@@ -1319,12 +1361,14 @@ private:
                 switch (c) {
                     //  Init phase 0
                     case HCI_RESET:
+                        sys_msg("BT 1/6: RESET ok");
                         cmd(HCI_READ_BUFFER_SIZE);
                         _state |= MASK_RESET;
                         break;
 
                     //  Init phase 1
                     case HCI_READ_BUFFER_SIZE:
+                        sys_msg("BT 2/6: BUF_SIZE ok");
                         cmd(HCI_READ_BD_ADDR);
                         _buffer_size = *((const hci_buffer_size*)(data+3));
                         _state |= MASK_READ_BUFFER_SIZE;
@@ -1333,6 +1377,7 @@ private:
                     //  Init phase 2
                     case HCI_READ_BD_ADDR:
                     {
+                        sys_msg("BT 3/6: BD_ADDR ok");
                         _localAddr = *((bdaddr_t*)(data+4)); // Local Address
                         _state |= MASK_READ_BD_ADDR;
 
@@ -1348,6 +1393,7 @@ private:
                     //  Init phase 3
                     case HCI_WRITE_SCAN_ENABLE:
                     {
+                        sys_msg("BT 4/6: DISCOVERABLE");
                         _state |= MASK_INITED;
                         _callback(CALLBACK_READY,data+3,1,_callback_ref);
 
@@ -1358,12 +1404,14 @@ private:
 
                     case HCI_WRITE_AUTH_ENABLE:
                     {
+                        sys_msg("BT 5/6: AUTH ok");
                         uint8_t mode = 1;
                         cmd(HCI_WRITE_SIMPLE_PAIRING_MODE,&mode,1); // enable SSP (BT 2.1+ Just Works)
                     }
                         break;
 
                     case HCI_WRITE_SIMPLE_PAIRING_MODE:
+                        sys_msg("BT 6/6: SSP ENABLED");
                         printf("SSP enabled, BT init complete\n");
                         break;
 
@@ -1394,6 +1442,13 @@ private:
 
                     case HCI_READ_STORED_LINK_KEY:
                         break;
+
+                    case HCI_INQUIRY_CANCEL:
+                        // Inquiry is now fully stopped — safe to page.
+                        // Fire INQUIRY_DONE so hid_server can connect to the pending device.
+                        printf("hci: inquiry_cancel complete\n");
+                        _callback(CALLBACK_INQUIRY_DONE,NULL,0,_callback_ref);
+                        break;
                 }
             }
                  break;
@@ -1401,8 +1456,18 @@ private:
                 break;
             case HCI_COMMAND_STATUS_EVT:    // after starting inquiry/connect etc
             {
-                int cmd = data[2] + (data[3] << 8);
-                PRINTF(" -> %s %04X %s\n",hci_cmd(cmd),cmd,hci_status_str(data[0]));
+                int c2 = data[2] + (data[3] << 8);
+                int st = data[0];
+                PRINTF(" -> %s %04X %s\n",hci_cmd(c2),c2,hci_status_str(st));
+                if (c2 == HCI_CREATE_CONNECTION) {
+                    char buf[32];
+                    if (st == 0)
+                        sys_msg("BT: page pending...");
+                    else {
+                        snprintf(buf, sizeof(buf), "BT: page FAIL st=%d", st);
+                        sys_msg(buf);
+                    }
+                }
             }
                 break;
             case HCI_QOS_SETUP_COMP_EVT:
@@ -1421,6 +1486,7 @@ private:
 
             case HCI_IO_CAPABILITY_REQUEST_EVT:
             {
+                sys_msg("BT: SSP IO_CAP req");
                 // SSP Just Works: NoInputNoOutput, no OOB, GeneralBonding (so link key is stored)
                 uint8_t buf[9];
                 memcpy(buf, data, 6);   // BD_ADDR of remote
@@ -1434,12 +1500,18 @@ private:
                 break;
 
             case HCI_USER_CONFIRMATION_REQUEST_EVT:
+                sys_msg("BT: SSP confirm");
                 printf("SSP: USER_CONFIRMATION_REQUEST — auto-accepting\n");
                 cmd(HCI_USER_CONFIRMATION_REQUEST_REPLY, data, 6);
                 break;
 
             case 0x36:  // HCI_SIMPLE_PAIRING_COMPLETE_EVT
+            {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "SSP done st=%d", (int)data[0]);
+                sys_msg(buf);
                 printf("SSP: pairing complete, status=%d\n", data[0]);
+            }
                 break;
 
             case 0x32:  // HCI_IO_CAPABILITY_RESPONSE_EVT (informational, remote side)
@@ -1518,6 +1590,11 @@ int l2_state(int s)
 int hci_start_inquiry(int secs)
 {
     return _hci->start_inquiry(secs);
+}
+
+int hci_cancel_inquiry()
+{
+    return _hci->cancel_inquiry();
 }
 
 int hci_update()

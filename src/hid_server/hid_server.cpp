@@ -851,8 +851,13 @@ void InputDevice::socket_changed(int socket, int state)
     if ((socket == _sdp) && (state == L2CAP_OPEN))  // wait for sdp channel to be open before sending query
         start_sdp();
     else if ((socket == _control) && (state == L2CAP_OPEN)) {
+        sys_msg("HID: control open!");
         //uint8_t protocol = 0x70;    // ask for boot protocol
         //l2_send(_control,&protocol,1);
+    }
+    else if ((socket == _interrupt) && (state == L2CAP_OPEN)) {
+        sys_msg("HID: CONNECTED!");
+        _state = OPEN;
     }
 }
 
@@ -936,18 +941,43 @@ class HIDSource {
         const auto& cb = *((const cbdata*)data);
         switch (evt) {
             case CALLBACK_READY:
-                hci_start_inquiry(5);       // inquire for 5 seconds
+                hci_start_inquiry(10);      // inquire for ~13 seconds
                 break;
 
             case CALLBACK_INQUIRY_RESULT:
-                add_device(&cb.ii.bdaddr,cb.ii.dev_class);
+            {
+                // Hard filter: only attempt to connect to the T50 controller (BD addr ends 49:32).
+                bool is_t50 = (cb.ii.bdaddr.b[0] == 0x32 && cb.ii.bdaddr.b[1] == 0x49);
+                if (!is_t50) break;
+
+                InputDevice* nd = add_device(&cb.ii.bdaddr, cb.ii.dev_class);
+                if (nd && nd->_state == InputDevice::CLOSED) {
+                    // Must stop inquiry before paging — ESP32 rejects CREATE_CONNECTION
+                    // while inquiry is active (error 0x9D controller busy).
+                    // Cancelling fires CALLBACK_INQUIRY_DONE (via COMMAND_COMPLETE handler)
+                    // which is where we actually call nd->connect().
+                    sys_msg("T50 found, cancelling inq");
+                    hci_cancel_inquiry();
+                }
+            }
                 break;
 
             case CALLBACK_INQUIRY_DONE:
-                for (auto* id : _devices)
-                    id->connect();
-                // always restart inquiry — keep looking for new controllers or reconnections
-                hci_start_inquiry(5);
+            {
+                // Connect to any T50 we found but haven't connected yet.
+                // Also fires after INQUIRY_CANCEL COMMAND_COMPLETE (not just natural end).
+                bool connected_any = false;
+                for (auto* dev : _devices) {
+                    if (dev->_state == InputDevice::CLOSED) {
+                        sys_msg("T50: connecting...");
+                        dev->connect();
+                        connected_any = true;
+                        break;  // one at a time
+                    }
+                }
+                if (!connected_any)
+                    hci_start_inquiry(10);
+            }
                 break;
 
             case CALLBACK_REMOTE_NAME:

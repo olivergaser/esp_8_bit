@@ -118,6 +118,7 @@ bdaddr_t strtoba(const char *str);
 typedef int (*hci_callback)(HCI_CALLBACK_EVENT evt, const void* data, int len, void *ref);
 int hci_init(hci_callback cb, void* ref);
 int hci_start_inquiry(int secs);
+int hci_cancel_inquiry();
 int hci_connect(const bdaddr_t* addr);
 int hci_accept_connection_request(const bdaddr_t* addr);
 int hci_authentication_requested(const bdaddr_t* addr);

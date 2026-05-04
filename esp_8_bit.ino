@@ -17,6 +17,7 @@
 #include "esp_system.h"
 #include "esp_int_wdt.h"
 #include "esp_spiffs.h"
+#include "esp_bt.h"
 #include "src/hid_server/hci_server.h"
 
 #define PERF  // some stats about where we spend our time
@@ -62,6 +63,7 @@ Emu* _emu = 0;            // emulator running on core 0
 uint32_t _frame_time = 0;
 uint32_t _drawn = 1;
 bool _inited = false;
+TaskHandle_t _emu_task_handle = NULL;
 
 void emu_init()
 {
@@ -118,7 +120,8 @@ void setup()
   disableCore0WDT();
   disableCore1WDT();
 
-  clear_bt_link_keys();                     // erase stale keys once per firmware flash (NVS, safe before btStart)
+  // clear_bt_link_keys();  // disabled
+
   mount_filesystem();                       // mount the filesystem!
   _emu = NewEmulator();                     // create the emulator!
 
@@ -127,7 +130,7 @@ void setup()
   hid_init("emu32");
   video_init(_emu->cc_width,_emu->flavor,_emu->composite_palette(),_emu->standard); // start the A/V pump on app core
   #else
-  xTaskCreatePinnedToCore(emu_task, "emu_task", EMULATOR == EMU_NES ? 5*1024 : 3*1024, NULL, 0, NULL, 0); // nofrendo needs 5k word stack, start on core 0
+  xTaskCreatePinnedToCore(emu_task, "emu_task", EMULATOR == EMU_NES ? 5*1024 : 3*1024, NULL, 0, &_emu_task_handle, 0); // nofrendo needs 5k word stack, start on core 0
   #endif
 }
 
@@ -157,13 +160,12 @@ void loop()
   #ifdef SINGLE_CORE
   emu_loop();
   #else
-  // start video then BT after emu has allocated its memory
   if (!_inited) {
     if (_lines) {
       printf("video_init\n");
       video_init(_emu->cc_width,_emu->flavor,_emu->composite_palette(),_emu->standard); // start the A/V pump
       printf("hid_init\n");
-      hid_init("emu32");                    // BT starts after emulator owns all its memory
+      hid_init("emu32");                    // BT after video — picture is priority
       _inited = true;
     } else {
       vTaskDelay(1);
