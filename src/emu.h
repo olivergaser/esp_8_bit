@@ -49,6 +49,8 @@ enum {
 
 extern "C"
 void* MALLOC32(int size, const char* name);
+extern "C"
+void* MALLOC32_BULK(int size, const char* name);
 
 class Emu {
 public:
@@ -135,8 +137,10 @@ public:
 
 void gui_start(Emu* emu, const char* path);
 void gui_hid(const uint8_t* hid, int len);  // Parse HID event
-void gui_update();
+void gui_update();                           // Core 0: audio + video only
+void gui_hid_poll();                         // Core 1: drain HID queue + process
 void gui_key(int keycode, int pressed, int mod);
+void gui_exec_insert(void* emu_task_handle); // Core 1: deferred ROM load
 
 extern "C"
 void gui_msg(const char* msg);         // temporarily display a msg

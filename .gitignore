@@ -1,0 +1,4 @@
+.DS_Store
+build/
+data/atari800/ATARIXL.ROM
+data/atari800/*.rom

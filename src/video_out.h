@@ -234,6 +234,20 @@ void* MALLOC32(int x, const char* label)
     return r;
 }
 
+// Large, non-DMA, non-hot buffers: use PSRAM when present (WROVER), else same as MALLOC32.
+extern "C"
+void* MALLOC32_BULK(int x, const char* label)
+{
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+        void* r = heap_caps_malloc(x,MALLOC_CAP_SPIRAM);
+        if (r) {
+            printf("MALLOC32_BULK %s:%d in PSRAM %08X\n",label,x,r);
+            return r;
+        }
+    }
+    return MALLOC32(x,label);
+}
+
 #else
 
 //====================================================================================================

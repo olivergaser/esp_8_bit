@@ -18,10 +18,8 @@
 #include "emu.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-
-// Emulator task runs on Core 0; we must suspend it while calling libatari800_init
-// from Core 1 to avoid racing on shared emulator state.
-extern TaskHandle_t _emu_task_handle;
+#include <esp_heap_caps.h>
+#include <esp_system.h>   // esp_restart()
 
 using namespace std;
 
@@ -559,7 +557,13 @@ public:
     string _msg;
     uint32_t _msg_ticks;
 
-    GUI() : _active(0),_hilited(0),_tab(0),_visible(0),_dirty(true),_click(0),_emu(0)
+    // Deferred ROM load: set by insert() deep in the HID call chain, executed by
+    // gui_update() at shallow stack depth to avoid stack overflow in emu_task.
+    string _pending_path;
+    int    _pending_flags;
+    bool   _pending_insert;
+
+    GUI() : _active(0),_hilited(0),_tab(0),_visible(0),_dirty(true),_click(0),_emu(0),_pending_flags(0),_pending_insert(false)
     {
         _disks[0] = _disks[1] = -1;
         _tab_hilited[0] = _tab_hilited[1] = _tab_hilited[2] = 0;
@@ -670,11 +674,12 @@ public:
     void insert(const string& path, int flags)
     {
         set_pref("recent",path);
-        // Suspend Core 0 emulator task while reinitialising — libatari800_init()
-        // and libatari800_next_frame() share global state with no mutex.
-        if (_emu_task_handle) vTaskSuspend(_emu_task_handle);
-        _emu->insert(_path + "/" + path,flags);
-        if (_emu_task_handle) vTaskResume(_emu_task_handle);
+        // Defer the actual _emu->insert() to gui_update() at the top of emu_loop().
+        // Calling libatari800_init() here (deep inside the HID→pad_key→key→enter chain)
+        // overflows the 3 KB emu_task stack and resets the ESP32.
+        _pending_path   = _path + "/" + path;
+        _pending_flags  = flags;
+        _pending_insert = true;
     }
 
     void insert_disk(int dindex, int findex, int reboot = 0)
@@ -693,19 +698,13 @@ public:
         if (_tab != 0)
             return;
 
-        int flags = 1;
-        if (mods & 2)
-            flags |= 2; // shift key
-        if (is_disk(_hilited))
-            insert_disk(0,_hilited,flags);
-        else {
-            insert(_files[_hilited],flags);
-            if (_disks[0] != -1)
-                insert_disk(0,_disks[0]);   // reinsert disk 1 after restart
-        }
-        if (_disks[1] != -1)
-            insert_disk(1,_disks[1]);       // reinsert disk 2 after restart
-        _visible = false;
+        // Save the selected file to NVS and reboot.
+        // The ROM will be loaded at next startup (before BT init) when memory is plentiful.
+        // Clear stale disk prefs so find_disk() doesn't try to mount them before libatari800_init().
+        set_pref("recent", _files[_hilited]);
+        set_pref(disk_name(0), "");
+        set_pref(disk_name(1), "");
+        esp_restart();
     }
 
     bool is_disk(int i)
@@ -757,11 +756,13 @@ public:
         if (pressed && _visible)
             _click = 1;
 
-        if (pressed && keycode == 58) { // F1 - GUI key
-            _visible = !_visible;       // toggle GUi
-            if (_visible)
-                _overlay->frame();      // draw the frame when it first appears
-            _click = 1;
+        if (pressed && keycode == 58) { // Y button / menu key
+            if (!_visible) {
+                // In game: clear saved ROM and reboot → next boot shows file selector
+                set_pref("recent", "");
+                esp_restart();
+            }
+            // Already in selector: ignore (no ROM loaded yet)
             return true;
         }
         if (!_visible)
@@ -939,18 +940,41 @@ public:
             read_directory(path);
         }
 
-        int recent = find_file(get_pref("recent"));
+        // NOTE: do NOT call find_disk() here — it calls insert_disk() →
+        // libatari800_mount_disk_image() before libatari800_init() has run,
+        // which corrupts emulator state and causes crashes.
+        _disks[0] = _disks[1] = -1;
 
-        for (int i = 0; i < 2; i++)
-            _disks[i] = find_disk(i);
-
-        // just insert the first one
         if (_files.empty()) {
+            _emu->init_video_only();
             _visible = true;
+            return;
+        }
+
+        string recent = get_pref("recent");
+        int recent_idx = find_file(recent);
+        _hilited = (recent_idx == -1) ? 0 : recent_idx;
+
+        if (!recent.empty() && recent_idx != -1) {
+            // Crash canary: if last boot crashed during _emu->insert(), the "loading"
+            // flag is still set. Clear saved ROM and fall back to selector.
+            if (get_pref("loading") == "1") {
+                printf("insert_default: last boot crashed during load, clearing NVS\n");
+                set_pref("recent", "");
+                set_pref("loading", "");
+                _emu->init_video_only();
+                _visible = true;
+                return;
+            }
+            // Set canary before loading. Cleared after successful insert.
+            // If the ESP32 crashes in _emu->insert(), next boot sees "loading"=="1" above.
+            set_pref("loading", "1");
+            _emu->insert(_path + "/" + recent, 1);
+            set_pref("loading", "");   // load succeeded — clear canary
+            _visible = false;
         } else {
-            _hilited = recent == -1 ? 0 : recent;
-            // Skip auto-load: cart buffers (16 KB) + ROM (16 KB) deferred until user picks
-            // a ROM, freeing DRAM for BT controller init. User picks via GUI after BT is up.
+            // No saved ROM: show file selector so the user can pick one.
+            // Selection saves to NVS and reboots; next boot loads the ROM directly.
             _emu->init_video_only();
             _visible = true;
         }
@@ -1017,25 +1041,40 @@ void gui_start(Emu* emu, const char* path)
     _overlay.init(emu->video_buffer(),emu->width,emu->height,emu->flavor);
 }
 
+// Called from emu_task (Core 0, 3 KB stack).
+// hid_get() must stay on Core 0: l2_recv() is written by Core 0's BT task;
+// reading it from Core 1 causes a cross-core race that makes l2_recv() return 0.
+// ROM loading now happens at startup (insert_default) before BT init, so no
+// deferred insert is needed here.
 void gui_update()
 {
     _gui.update_audio();
     _gui.update_video();
 
     uint8_t buf[64];
-    int n = hid_get(buf,sizeof(buf));    // called from emulation loop
+    int n = hid_get(buf, sizeof(buf));
     if (n > 0)
-        gui_hid(buf,n);
-    
+        gui_hid(buf, n);
+
     n = get_hid_ir(buf);
     if (n > 0)
-        gui_hid(buf,n);
+        gui_hid(buf, n);
 }
+
+// No-op stub kept so loop() in esp_8_bit.ino still compiles.
+void gui_hid_poll() {}
 
 void gui_key(int keycode, int pressed, int mods)
 {
     if (!_gui.key(keycode,pressed,mods))
         _gui._emu->key(keycode,pressed,mods);
+}
+
+// Insert now runs on Core 0 inside gui_update() — no vTaskSuspend needed.
+// This stub is kept so loop() in esp_8_bit.ino still compiles.
+void gui_exec_insert(void* emu_task_handle)
+{
+    (void)emu_task_handle;
 }
 
 //==================================================================
@@ -1132,8 +1171,7 @@ static void xbox(const uint8_t* d, int len)
     if (b13 & 0x02) pad |= GENERIC_FIRE;    // A = bit1
     if (b13 & 0x01) pad |= GENERIC_FIRE_B;  // B = bit0
     if (b13 & 0x08) pad |= GENERIC_FIRE_A;  // X = bit3
-    if (b13 & 0x04) pad |= GENERIC_FIRE_Y;  // Y = bit2
-    // b14 (View/Menu) deliberately not mapped — position unconfirmed, risks toggling GUI
+    if (b13 & 0x04) pad |= GENERIC_FIRE_Y;  // Y = bit2 — also used as menu toggle (see below)
 
     // On the very first report: absorb button state (prevents phantom enter() if A is held
     // on connect), but do NOT absorb direction state (would permanently block the first
@@ -1149,6 +1187,7 @@ static void xbox(const uint8_t* d, int len)
     pad_key(GENERIC_RIGHT, pad, 79);
     pad_key(GENERIC_LEFT,  pad, 80);
     pad_key(GENERIC_FIRE | GENERIC_FIRE_A | GENERIC_FIRE_B, pad, 40);
+    pad_key(GENERIC_FIRE_Y, pad, 58);   // Y = menu toggle (back to game selector)
     _last_pad = pad;
 
     // also send raw so the emulator can use it

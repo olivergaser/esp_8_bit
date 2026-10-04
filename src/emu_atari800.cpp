@@ -1167,7 +1167,7 @@ public:
             _lines[y] = (uint8_t*)s;
             s += width;
         }
-        under_atarixl_os = (uint8_t*)MALLOC32(16*1024,"under_atarixl_os");
+        under_atarixl_os = (uint8_t*)MALLOC32_BULK(16*1024,"under_atarixl_os");
         // Cart save-state buffers deferred to first cart insert: saves 16 KB DRAM
         // for BT controller init (which fails with NO_MEM otherwise).
         under_cart809F = NULL;
@@ -1178,9 +1178,9 @@ public:
     void ensure_cart_buffers()
     {
         if (!under_cart809F)
-            under_cart809F = (uint8_t*)MALLOC32(8*1024,"under_cart809F");
+            under_cart809F = (uint8_t*)MALLOC32_BULK(8*1024,"under_cart809F");
         if (!under_cartA0BF)
-            under_cartA0BF = (uint8_t*)MALLOC32(8*1024,"under_cartA0BF");
+            under_cartA0BF = (uint8_t*)MALLOC32_BULK(8*1024,"under_cartA0BF");
     }
 
     void clear_screen()
@@ -1267,8 +1267,8 @@ public:
         }
 
         switch (cart_type) {
-            case 1: return "-atari -cart-type 1 -cart \"" + path + "\"";
-            case 2: return "-atari -cart-type 2 -cart \"" + path + "\"";
+            case 1: return "-xl -cart-type 1 -cart \"" + path + "\"";
+            case 2: return "-xl -cart-type 2 -cart \"" + path + "\"";
             case 4: return "-5200 -cart-type 4 -cart \"" + path + "\"";
         }
 

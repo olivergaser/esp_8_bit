@@ -383,7 +383,7 @@ public:
 
     bool write(const uint8_t* data, int len)
     {
-        if (esp_get_free_heap_size() < 4096) {
+        if (esp_get_free_heap_size() < 2048) {
             printf("PacketQ::write: LOW HEAP (%d), dropping packet\n", (int)esp_get_free_heap_size());
             return false;
         }
@@ -558,7 +558,7 @@ public:
         const uint8_t* data = ((const uint8_t*)p) + 5;
         int len = p->length;
         if (pt == 2) {  // start of a packet
-            if (esp_get_free_heap_size() < 4096) {
+            if (esp_get_free_heap_size() < 2048) {
                 printf("BTDevice::data: LOW HEAP (%d), dropping packet\n", (int)esp_get_free_heap_size());
                 _packet_pos = 0;
                 return false;
@@ -707,7 +707,7 @@ public:
     int send(const void* data = 0, int len = 0, int cid = 1)
     {
         int n = sizeof(l2cap_data) + len;
-        if (esp_get_free_heap_size() < 4096) {
+        if (esp_get_free_heap_size() < 2048) {
             printf("BTDevice::send: LOW HEAP (%d), dropping\n", (int)esp_get_free_heap_size());
             return -1;
         }
@@ -1002,7 +1002,7 @@ private:
     // hci command
     int cmd(uint16_t c, const void* data = 0, int len = 0)
     {
-        if (esp_get_free_heap_size() < 4096) {
+        if (esp_get_free_heap_size() < 2048) {
             printf("HCI::cmd: LOW HEAP (%d), dropping cmd 0x%04X\n", (int)esp_get_free_heap_size(), c);
             return -1;
         }

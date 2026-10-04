@@ -289,7 +289,12 @@ void *Util_malloc(size_t size)
 #ifdef ESP_PLATFORM
     // Use 32-bit capable heap (IRAM+DRAM) to avoid exhausting general heap
     // which is shared with the BT stack.
-    void *ptr = heap_caps_malloc(size, MALLOC_CAP_32BIT);
+    void *ptr = NULL;
+    // Big blocks (cart/ROM images) go to PSRAM if fitted (WROVER), keeping DRAM for BT.
+    if (size >= 4096 && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0)
+        ptr = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    if (ptr == NULL)
+        ptr = heap_caps_malloc(size, MALLOC_CAP_32BIT);
 #else
     void *ptr = malloc(size);
 #endif

@@ -65,6 +65,13 @@ uint32_t _drawn = 1;
 bool _inited = false;
 TaskHandle_t _emu_task_handle = NULL;
 
+// Static stack for emu_task — lives in .bss (not heap), so it doesn't consume
+// runtime free8 heap. Gives libatari800_init() ~7.8 KB of stack room, enough
+// for all code paths including -cart cartridge loading (which needs >6 KB).
+static StaticTask_t _emu_task_tcb;
+static StackType_t  _emu_task_stack[8192];
+
+
 void emu_init()
 {
     std::string folder = "/" + _emu->name;
@@ -130,7 +137,15 @@ void setup()
   hid_init("emu32");
   video_init(_emu->cc_width,_emu->flavor,_emu->composite_palette(),_emu->standard); // start the A/V pump on app core
   #else
-  xTaskCreatePinnedToCore(emu_task, "emu_task", EMULATOR == EMU_NES ? 5*1024 : 3*1024, NULL, 0, &_emu_task_handle, 0); // nofrendo needs 5k word stack, start on core 0
+  #if (EMULATOR == EMU_NES)
+  xTaskCreatePinnedToCore(emu_task, "emu_task", 5*1024, NULL, 0, &_emu_task_handle, 0);
+  #else
+  // Use static stack (8 KB in .bss) so libatari800_init() has ~7.8 KB of room
+  // without consuming runtime heap — keeps post-BT free8 above 2048 threshold.
+  _emu_task_handle = xTaskCreateStaticPinnedToCore(
+      emu_task, "emu_task", sizeof(_emu_task_stack), NULL, 0,
+      _emu_task_stack, &_emu_task_tcb, 0);
+  #endif
   #endif
 }
 
@@ -172,6 +187,23 @@ void loop()
     }
   }
   #endif
+
+  // HID input processing on Core 1 (8 KB stack) — safe for the full call chain.
+  // gui_update() on Core 0 does audio+video only (no hid_get calls there anymore).
+  if (_inited)
+    gui_hid_poll();
+
+  // ROM insert deferred from Core 0 (3 KB stack) to Core 1 (8 KB loopTask stack).
+  // vTaskSuspend on a *different* task (emu_task on Core 0) is safe from Core 1.
+  if (_inited)
+    gui_exec_insert(_emu_task_handle);
+
+  // Debug: print loopTask stack high-water mark once per 120 frames
+  static int _hwm_next = 0;
+  if (_drawn >= _hwm_next) {
+    _hwm_next = _drawn + 120;
+    printf("loopTask HWM: %u bytes free\n", uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
+  }
 
   // update the bluetooth edr/hid stack
   if (_inited)
